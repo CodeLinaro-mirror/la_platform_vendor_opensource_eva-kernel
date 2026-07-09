@@ -1820,6 +1820,12 @@ int msm_cvp_set_sysprop_sess(struct msm_cvp_inst *inst,
 			if (!dma_buf) {
 				dprintk(CVP_ERR, "%s: msm_cvp_smem_get_dma_buf failed\n", __func__);
 				rc = -EINVAL;
+			} else if (dma_buf->size < ALIGNED_SW_DBG_BUF_SIZE) {
+				dprintk(CVP_ERR,
+					"%s: SW DBG buf size %lu smaller than required %lu\n",
+					__func__, dma_buf->size, ALIGNED_SW_DBG_BUF_SIZE);
+				dma_buf_put(dma_buf);
+				rc = -EINVAL;
 			} else {
 				rc = dma_buf_begin_cpu_access(dma_buf, DMA_BIDIRECTIONAL);
 				if (rc) {
