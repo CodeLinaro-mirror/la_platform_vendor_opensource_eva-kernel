@@ -1614,14 +1614,23 @@ void msm_cvp_ssr_handler(struct work_struct *work)
 	ops_tbl = core->dev_ops;
 
 	if (core->ssr_type == SSR_SESSION_ABORT) {
-		struct msm_cvp_inst *inst = NULL, *s, *inst_temp;
+		struct msm_cvp_inst *inst = NULL, *inst_temp;
+		void *sess = NULL;
+		bool valid;
 
 		dprintk(CVP_ERR, "Session abort triggered\n");
 		mutex_lock(&core->lock);
 		list_for_each_entry_safe(inst, inst_temp, &core->instances, list) {
 			if (inst != NULL) {
-				s = cvp_get_inst_validate(core, inst);
-				if (!s) {
+				valid = false;
+				if (inst->session) {
+					sess = get_sess_from_idr(inst);
+					if (sess && sess == inst->session &&
+							!call_hfi_op(ops_tbl,
+								validate_session, sess, __func__))
+						valid = true;
+				}
+				if (!valid) {
 					dprintk(CVP_WARN, "%s: Session is not valid\n",
 						__func__);
 					continue;
@@ -1630,7 +1639,6 @@ void msm_cvp_ssr_handler(struct work_struct *work)
 					"Session to abort: inst %#x ref %x\n",
 					inst, kref_read(&inst->kref));
 				print_hfi_queue_info(ops_tbl);
-				cvp_put_inst(s);
 			} else {
 				dprintk(CVP_WARN, "No active CVP session to abort\n");
 			}
