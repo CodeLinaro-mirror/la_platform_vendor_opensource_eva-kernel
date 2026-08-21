@@ -464,7 +464,7 @@ int msm_cvp_close(void *instance)
 			goto exit;
 		}
 		if (inst->state == MSM_CVP_CORE_UNINIT)
-			return -EINVAL;
+			goto exit;
 	}
 
 	if (inst->session_type != MSM_CVP_BOOT) {
