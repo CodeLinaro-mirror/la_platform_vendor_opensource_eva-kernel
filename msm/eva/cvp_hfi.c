@@ -2604,7 +2604,14 @@ static int iris_hfi_core_release(void *dev)
 	__dsp_shutdown(device);
 
 	__disable_subcaches(device);
-	ipcc_iova = __read_register(device, CVP_MMAP_ADDR);
+	/*
+	 * Use the iova cached at map time instead of re-reading
+	 * CVP_MMAP_ADDR here: if the device is already powered off
+	 * (e.g. __resume() already tore it down after a boot failure),
+	 * the register read returns garbage and unmapping it warns in
+	 * the IOMMU driver.
+	 */
+	ipcc_iova = device->res->ipcc_reg_base_iova;
 	msm_cvp_unmap_ipcc_regs(ipcc_iova);
 	__unload_fw(device);
 	__hwfence_regs_unmap(device);
@@ -5128,6 +5135,23 @@ static void power_off_iris2(struct iris_hfi_device *device)
 		current->pid, current->tgid, "pwr");
 }
 
+static void iris_hfi_boot_fail_work_handler(struct work_struct *work)
+{
+	struct msm_cvp_core *core;
+	struct msm_cvp_cb_cmd_done response = {0};
+	enum hal_command_response cmd = HAL_SYS_ERROR;
+
+	core = cvp_driver->cvp_core;
+	if (!core)
+		return;
+
+	dprintk(CVP_ERR, "Handling FW boot failure as a sys error\n");
+	response.device_id = 0;
+	handle_sys_error(cmd, (void *) &response);
+}
+
+static DECLARE_WORK(iris_hfi_boot_fail_work, iris_hfi_boot_fail_work_handler);
+
 int __resume(struct iris_hfi_device *device)
 {
 	int rc = 0;
@@ -5209,6 +5233,16 @@ exit:
 	return rc;
 err_reset_core:
 	__tzbsp_set_cvp_state(TZ_SUBSYS_STATE_SUSPEND);
+	if (msm_cvp_fw_boot_recovery) {
+		/*
+		 * Following the same flow of core_init failure
+		 * to skip parallel processing of session_init
+		 */
+		__set_state(device, IRIS_STATE_DEINIT);
+		__unload_fw(device);
+		dprintk(CVP_ERR, "FW failed to boot on resume, scheduling sys error recovery\n");
+		queue_work(device->cvp_workq, &iris_hfi_boot_fail_work);
+	}
 err_set_cvp_state:
 	power_off_iris2(device);
 err_iris_power_on:

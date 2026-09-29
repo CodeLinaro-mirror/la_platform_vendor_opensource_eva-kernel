@@ -713,6 +713,7 @@ int msm_cvp_unmap_ipcc_regs(u32 iova)
 		return -EINVAL;
 	}
 	dma_unmap_resource(cb->dev, iova, size, DMA_BIDIRECTIONAL, 0);
+	dev->res->ipcc_reg_base_iova = 0;
 
 	return 0;
 }
