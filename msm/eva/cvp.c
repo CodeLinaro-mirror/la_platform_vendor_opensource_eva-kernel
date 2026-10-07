@@ -551,6 +551,8 @@ static int msm_cvp_pm_suspend(struct device *dev)
 	int rc = 0;
 	struct msm_cvp_core *core;
 
+	pr_info(CVP_PID_TAG "%s\n",
+		current->pid, current->tgid, "pwr", __func__);
 	/*
 	 * Bail out if
 	 * - driver possibly not probed yet
@@ -580,7 +582,8 @@ static int msm_cvp_pm_suspend(struct device *dev)
 
 static int msm_cvp_pm_resume(struct device *dev)
 {
-	dprintk(CVP_INFO, "%s\n", __func__);
+	pr_info(CVP_PID_TAG "%s\n",
+		current->pid, current->tgid, "pwr", __func__);
 	return 0;
 }
 

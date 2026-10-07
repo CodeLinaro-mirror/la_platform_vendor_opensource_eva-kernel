@@ -3472,58 +3472,44 @@ static int __power_collapse(struct iris_hfi_device *device, bool force)
 
 	__flush_debug_queue(device, device->raw_packet);
 
-	pc_ready = __read_register(device, CVP_CTRL_STATUS) &
-		CVP_CTRL_STATUS_PC_READY;
-	if (!pc_ready) {
+	wfi_status = __read_register(device,
+			CVP_WRAPPER_CPU_STATUS);
+	idle_status = __read_register(device,
+			CVP_CTRL_STATUS);
+	if (!(wfi_status & BIT(0))) {
+		dprintk(CVP_WARN,
+			"Wfi_status (%#x) bit not set\n",
+			wfi_status);
+	}
+	if (!(idle_status & BIT(30))) {
+		dprintk(CVP_WARN,
+			"Idle_status (%#x) bit not set\n",
+			idle_status);
+	}
+
+	rc = __prepare_pc(device);
+	if (rc) {
+		dprintk(CVP_WARN, "Failed PC %d\n", rc);
+		goto skip_power_off;
+	}
+
+	while (count < max_tries) {
 		wfi_status = __read_register(device,
 				CVP_WRAPPER_CPU_STATUS);
-		idle_status = __read_register(device,
+		pc_ready = __read_register(device,
 				CVP_CTRL_STATUS);
-		if (!(wfi_status & BIT(0))) {
-			dprintk(CVP_WARN,
-				"Skipping PC as wfi_status (%#x) bit not set\n",
-				wfi_status);
-			goto skip_power_off;
-		}
-		if (!(idle_status & BIT(30))) {
-			dprintk(CVP_WARN,
-				"Skipping PC as idle_status (%#x) bit not set\n",
-				idle_status);
-			goto skip_power_off;
-		}
+		if ((wfi_status & BIT(0)) && (pc_ready &
+			CVP_CTRL_STATUS_PC_READY))
+			break;
+		usleep_range(150, 250);
+		count++;
+	}
 
-		rc = __prepare_pc(device);
-		if (rc) {
-			dprintk(CVP_WARN, "Failed PC %d\n", rc);
-			goto skip_power_off;
-		}
-
-		while (count < max_tries) {
-			wfi_status = __read_register(device,
-					CVP_WRAPPER_CPU_STATUS);
-			pc_ready = __read_register(device,
-					CVP_CTRL_STATUS);
-			if ((wfi_status & BIT(0)) && (pc_ready &
-				CVP_CTRL_STATUS_PC_READY))
-				break;
-			usleep_range(150, 250);
-			count++;
-		}
-
-		if (count == max_tries) {
-			dprintk(CVP_ERR,
-				"Skip PC. Core is not ready (%#x, %#x)\n",
-				wfi_status, pc_ready);
-			goto skip_power_off;
-		}
-	} else {
-		wfi_status = __read_register(device, CVP_WRAPPER_CPU_STATUS);
-		if (!(wfi_status & BIT(0))) {
-			dprintk(CVP_WARN,
-				"Skip PC as wfi_status (%#x) bit not set\n",
-				wfi_status);
-			goto skip_power_off;
-		}
+	if (count == max_tries) {
+		dprintk(CVP_ERR,
+			"Skip PC. Core is not ready (%#x, %#x)\n",
+			wfi_status, pc_ready);
+		goto skip_power_off;
 	}
 
 	rc = __suspend(device);
@@ -5131,6 +5117,7 @@ static void power_off_iris2(struct iris_hfi_device *device)
 int __resume(struct iris_hfi_device *device)
 {
 	int rc = 0;
+	u32 ctrl_status = 0;
 	struct msm_cvp_core *core;
 	CVPKERNEL_ATRACE_BEGIN("__resume");
 
@@ -5169,6 +5156,13 @@ int __resume(struct iris_hfi_device *device)
 	__setup_ucregion_memory_map(device);
 
 	/* RUMI: set CVP_CTRL_INIT register to disable synx in FW */
+
+	ctrl_status = __read_register(device, CVP_CTRL_STATUS);
+	if (ctrl_status) {
+		dprintk(CVP_WARN, "%s: CVP control status non-zero %x. Writing register to 0\n",
+			__func__, ctrl_status);
+		__write_register(device, CVP_CTRL_STATUS, 0x0);
+	}
 
 	/* Reboot the firmware */
 	rc = __tzbsp_set_cvp_state(TZ_SUBSYS_STATE_RESUME);
