@@ -1486,7 +1486,16 @@ int msm_cvp_session_stop(struct msm_cvp_inst *inst,
 	/* Send SESSION_STOP command */
 	ktid = atomic64_inc_return(&inst->core->kernel_trans_id);
 	ktid &= (FENCE_BIT - 1);
+	mutex_lock(&inst->lock);
+	if (!inst->session) {
+		mutex_unlock(&inst->lock);
+		dprintk(CVP_WARN, "%s: session already cleaned, session_id = %#x\n",
+				__func__, inst->sess_id);
+		rc = -ECONNRESET;
+		goto stop_thread;
+	}
 	rc = call_hfi_op(ops_tbl, session_stop, (void *)inst->session, ktid);
+	mutex_unlock(&inst->lock);
 	if (rc) {
 		dprintk(CVP_WARN, "%s: session stop failed rc %d\n",
 				__func__, rc);
@@ -2286,7 +2295,21 @@ int cvp_session_flush_all(struct msm_cvp_inst *inst)
 
 	ktid = atomic64_inc_return(&inst->core->kernel_trans_id);
 	ktid &= (FENCE_BIT - 1);
+	/*
+	 * inst->session is freed by msm_cvp_comm_session_clean() under
+	 * inst->lock, possibly from the closing thread. Hold the lock so
+	 * the HAL session cannot be freed while the flush is sent.
+	 */
+	mutex_lock(&inst->lock);
+	if (!inst->session) {
+		mutex_unlock(&inst->lock);
+		dprintk(CVP_WARN, "%s: session already cleaned, session_id = %#x\n",
+				__func__, inst->sess_id);
+		rc = -ECONNRESET;
+		goto exit;
+	}
 	rc = call_hfi_op(ops_tbl, session_flush, (void *)inst->session, ktid);
+	mutex_unlock(&inst->lock);
 	if (rc) {
 		dprintk(CVP_ERR, "%s: continue flush without fw. rc %d\n",
 		__func__, rc);
