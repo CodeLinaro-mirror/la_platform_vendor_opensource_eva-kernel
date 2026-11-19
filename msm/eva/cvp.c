@@ -342,10 +342,10 @@ static int finish_ssr(struct msm_cvp_core* core)
 	}
 	hfi_device_data = (struct iris_hfi_device *) core->device->hfi_device_data;
 	if (!hfi_device_data) {
-		dprintk(CVP_ERR, "%s invalid hfi_device_data");
+		dprintk(CVP_ERR, "%s invalid hfi_device_data", __func__);
 		return -EINVAL;
 	} else if (!hfi_device_data->cvp_workq) {
-		dprintk(CVP_ERR, "%s cvp_workq not initialized");
+		dprintk(CVP_ERR, "%s cvp_workq not initialized", __func__);
 		return -EINVAL;
 	}
 
@@ -367,7 +367,7 @@ static int finish_ssr(struct msm_cvp_core* core)
 	return rc;
 }
 
-static int pil_load()
+static int pil_load(void)
 {
 	int rc = 0;
 	struct msm_cvp_inst *inst;
@@ -445,7 +445,7 @@ static int msm_probe_cvp_device(struct platform_device *pdev)
 		goto err_alloc_chrdev;
 	}
 
-	core->class = class_create(THIS_MODULE, CLASS_NAME);
+	core->class = class_create(CLASS_NAME);
 	if (IS_ERR(core->class)) {
 		rc = PTR_ERR(core->class);
 		dprintk(CVP_ERR, "class_create failed: %d\n",
@@ -609,20 +609,19 @@ static int msm_cvp_probe(struct platform_device *pdev)
 	return -EINVAL;
 }
 
-static int msm_cvp_remove(struct platform_device *pdev)
+static void msm_cvp_remove(struct platform_device *pdev)
 {
-	int rc = 0;
 	struct msm_cvp_core *core;
 
 	if (!pdev) {
 		dprintk(CVP_ERR, "%s invalid input %pK", __func__, pdev);
-		return -EINVAL;
+		return;
 	}
 
 	core = dev_get_drvdata(&pdev->dev);
 	if (!core) {
 		dprintk(CVP_ERR, "%s invalid core", __func__);
-		return -EINVAL;
+		return;
 	}
 
 	cvp_hfi_deinitialize(core->hfi_type, core->device);
@@ -636,7 +635,6 @@ static int msm_cvp_remove(struct platform_device *pdev)
 	mutex_destroy(&core->lock);
 	mutex_destroy(&core->clk_lock);
 	kfree(core);
-	return rc;
 }
 
 static int msm_cvp_pm_suspend(struct device *dev)
@@ -746,7 +744,8 @@ static void __exit msm_cvp_exit(void)
 		dprintk(CVP_ERR, "%s: finish_ssr failed\n", __func__);
 	}
 
-	cvp_dsp_device_exit();
+	if (core->resources.dsp_enabled)
+		cvp_dsp_device_exit();
 	kmem_cache_destroy(cvp_driver->msg_cache.cache);
 	kmem_cache_destroy(cvp_driver->frame_cache.cache);
 	kmem_cache_destroy(cvp_driver->buf_cache.cache);
@@ -763,4 +762,6 @@ module_init(msm_cvp_init);
 module_exit(msm_cvp_exit);
 
 MODULE_SOFTDEP("pre: msm-mmrm");
+MODULE_DESCRIPTION("Qualcomm EVA driver");
 MODULE_LICENSE("GPL v2");
+MODULE_IMPORT_NS("DMA_BUF");

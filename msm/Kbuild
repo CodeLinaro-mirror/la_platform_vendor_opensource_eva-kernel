@@ -29,7 +29,7 @@ ccflags-y += -DCONFIG_EVA_KALAMA=1
 endif
 
 ifeq ($(CONFIG_EVA_LE), 1)
-ccflags-y += -DCONFIG_EVA_TVM=1
+ccflags-y += -DTARGET_SYNX_ENABLE -DCONFIG_MSM_GLOBAL_SYNX
 endif
 
 msm-eva-objs := eva/cvp.o \

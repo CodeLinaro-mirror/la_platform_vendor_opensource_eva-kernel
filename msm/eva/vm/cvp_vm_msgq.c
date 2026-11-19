@@ -41,7 +41,7 @@ static int cvp_msgq_receiver(void *data)
 
 		if (rc != 0 ) {
 			dprintk(CVP_ERR,
-			"%s: gh_msgq_recv fail rc=%d handle=%#x msg_ptr=%#x\n",
+			"%s: gh_msgq_recv fail rc=%d handle=%pK msg_ptr=%pK\n",
 			__func__, rc, msgq_drv->config.handle, msg_ptr);
 
 			if (rc != -EAGAIN) {
@@ -80,7 +80,7 @@ static int cvp_msgq_receiver(void *data)
 				/* sanity check on size information */
 				if (size > sizeof(*msg_ptr)) {
 					dprintk(CVP_ERR,
-						"%s: msg size %d exceed max size supported %d \n",
+						"%s: msg size %zu exceed max size supported %zu\n",
 						__func__, size, sizeof(*msg_ptr));
 					rc = -E2BIG;
 					msgq_drv->pending_local_cmd.type = 0;
@@ -102,7 +102,7 @@ static int cvp_msgq_receiver(void *data)
 			}
 			else {
 				dprintk(CVP_ERR,
-				"%s: Msg rejected, local cmd in use type %d\n",
+				"%s: Msg rejected, local cmd in use type %u\n",
 				__func__, msgq_drv->pending_local_cmd.type);
 			}
 		}
@@ -115,7 +115,7 @@ static int cvp_msgq_receiver(void *data)
 				msgq_drv->pending_remote_rsp.type) ||
 				(msgq_drv->pending_remote_rsp.type > CVP_MAX_IPC_CMD + 1)) {
 				dprintk(CVP_ERR,
-				"%s: Msg disgard,recv type %d, pend local %d\n",
+				"%s: Msg disgard,recv type %u, pend local %u\n",
 				__func__, msg_ptr->type,
 				msgq_drv->pending_remote_rsp.type);
 			}
@@ -187,10 +187,10 @@ static int cvp_msgq_cb(struct notifier_block *nb,
 	if (vm_status_payload->vm_status != GH_RM_VM_STATUS_READY)
 		return -12;
 
-	if (gh_rm_get_vmid(msgq_config->peer_id, &peer_vmid))
+	if (ghd_rm_get_vmid(msgq_config->peer_id, &peer_vmid))
 		return -13;
 
-	if (gh_rm_get_vmid(GH_PRIMARY_VM, &self_vmid))
+	if (ghd_rm_get_vmid(GH_PRIMARY_VM, &self_vmid))
 		return -14;
 
 	if (peer_vmid != vm_status_payload->vmid)
@@ -208,8 +208,8 @@ static int cvp_msgq_cb(struct notifier_block *nb,
 		dprintk(CVP_ERR, "PVM failed to register msgq %d\n", rc);
 		return rc;
 	}
-	dprintk(CVP_VM, "%s: gh_msgq_register handle: %x\n",
-			__func__, msgq_config->handle);
+	dprintk(CVP_VM, "%s: gh_msgq_register handle: %pK\n",
+		__func__, msgq_config->handle);
 
 	rc = cvp_complete_msgq_init(msgq_drv);
 
@@ -270,7 +270,7 @@ static int cvp_msgq_send_cmd(struct cvp_msgq_drv *msgq_drv,
 
 	if (msg_size > GH_MSGQ_MAX_MSG_SIZE_BYTES) {
 		dprintk(CVP_ERR,
-			"%s: msg size %d exceed max size supported %d \n",
+			"%s: msg size %zu exceed max size supported %d\n",
 			__func__, msg_size, GH_MSGQ_MAX_MSG_SIZE_BYTES);
 		rc = -E2BIG;
 		goto err_param_check;
@@ -305,7 +305,7 @@ static int cvp_msgq_send_cmd(struct cvp_msgq_drv *msgq_drv,
 	if (!wait_for_completion_timeout(
 		&msgq_drv->completions[msgq_drv->pending_remote_rsp.type - 1],
 		msecs_to_jiffies(CVP_VM_RESPONSE_TIMEOUT))) {
-		dprintk(CVP_ERR, "%s cvp ipc msg type %d timeout\n",
+		dprintk(CVP_ERR, "%s cvp ipc msg type %u timeout\n",
 			__func__, msgq_drv->pending_remote_rsp.type-1);
 		rc = -ETIMEDOUT;
 	}

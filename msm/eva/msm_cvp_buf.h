@@ -10,6 +10,7 @@
 #include <linux/poll.h>
 #include <linux/types.h>
 #include <linux/dma-buf.h>
+#include <linux/iosys-map.h>
 #include <linux/dma-heap.h>
 #include <linux/refcount.h>
 #include <media/msm_eva_private.h>
@@ -66,11 +67,17 @@ struct cvp_dma_mapping_info {
 	void *cb_info;
 };
 
+struct cvp_dma_buf_vmap {
+	struct iosys_map map;
+	void *vaddr;
+};
+
 struct msm_cvp_smem {
 	struct list_head list;
 	atomic_t refcount;
 	struct dma_buf *dma_buf;
 	void *kvaddr;
+	struct cvp_dma_buf_vmap vmap;
 	u32 device_addr;
 	dma_addr_t dma_handle;
 	u32 size;
@@ -165,6 +172,11 @@ int print_smem(u32 tag, const char *str,
 		struct msm_cvp_smem *smem);
 
 /*Kernel DMA buffer and IOMMU mapping functions*/
+void cvp_buf_map_set_vaddr(struct cvp_dma_buf_vmap *vmap, void *vaddr);
+int msm_cvp_dma_buf_vmap(struct dma_buf *dmabuf,
+	struct cvp_dma_buf_vmap *vmap);
+void msm_cvp_dma_buf_vunmap(struct dma_buf *dmabuf,
+	struct cvp_dma_buf_vmap *vmap);
 int msm_cvp_smem_alloc(size_t size, u32 align, int map_kernel,
 			void  *res, struct msm_cvp_smem *smem);
 int msm_cvp_smem_free(struct msm_cvp_smem *smem);
@@ -212,7 +224,7 @@ int msm_cvp_unmap_user_persist(struct msm_cvp_inst *inst,
 			unsigned int offset, unsigned int buf_num);
 int msm_cvp_map_user_persist(struct msm_cvp_inst *inst,
 			struct eva_kmd_hfi_packet *in_pkt,
-			unsigned int offset, unsigned int buf_num, uint32_t *fd_arr);
+			unsigned int offset, unsigned int buf_num, s32 *fd_arr);
 int msm_cvp_map_frame(struct msm_cvp_inst *inst,
 		struct eva_kmd_hfi_packet *in_pkt,
 		unsigned int offset, unsigned int buf_num);

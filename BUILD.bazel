@@ -1,0 +1,50 @@
+# SPDX-License-Identifier: GPL-2.0-only
+
+load("//build/kernel/kleaf:kernel.bzl", "ddk_headers")
+load("@bazel_skylib//rules:common_settings.bzl", "bool_flag")
+load(":eva_modules.bzl", "define_kalama_le")
+
+package(default_visibility = ["//visibility:public"])
+
+# Match CONFIG_EVA_LE=1 in msm/Kbuild without enabling TVM by default.
+bool_flag(
+    name = "eva_le",
+    build_setting_default = False,
+)
+
+config_setting(
+    name = "eva_le_enabled",
+    flag_values = {":eva_le": "true"},
+)
+
+ddk_headers(
+    name = "uapi_headers",
+    hdrs = glob([
+        "include/**/*.h",
+    ]),
+    includes = [
+        "include",
+        "include/uapi",
+        "include/uapi/eva",
+    ],
+)
+
+ddk_headers(
+    name = "msm_headers",
+    hdrs = glob([
+        "msm/eva/**/*.h",
+    ]),
+    includes = [
+        "msm/eva",
+    ],
+)
+
+ddk_headers(
+    name = "eva_headers",
+    hdrs = [
+        ":uapi_headers",
+        ":msm_headers",
+    ],
+)
+
+define_kalama_le()

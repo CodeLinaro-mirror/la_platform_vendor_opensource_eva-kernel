@@ -6,6 +6,7 @@
 
 #include <linux/bitops.h>
 #include <linux/slab.h>
+#include <linux/stddef.h>
 #include <linux/list.h>
 #include <linux/interrupt.h>
 #include <linux/hash.h>
@@ -541,15 +542,18 @@ static void hfi_process_sys_get_prop_image_version(
 		struct cvp_hfi_msg_sys_property_info_packet *pkt)
 {
 	int i = 0;
-	const u32 version_string_size = 128;
+	const u32 version_string_size = CVP_VERSION_LENGTH;
+	const size_t version_offset =
+		offsetof(struct cvp_hfi_msg_sys_property_info_packet,
+			rg_property_data) + sizeof(pkt->rg_property_data[0]);
 	u8 *str_image_version;
-	int req_bytes;
 
-	req_bytes = pkt->size - sizeof(*pkt);
-	if (req_bytes < (signed int)version_string_size ||
+	/* Validate the firmware payload using its offset, not the full struct size. */
+	if (pkt->size < version_offset + version_string_size ||
 			!pkt->rg_property_data[1] ||
-			pkt->num_properties > 1) {
-		dprintk(CVP_ERR, "%s: bad_pkt: %d\n", __func__, req_bytes);
+			pkt->num_properties != 1) {
+		dprintk(CVP_ERR, "%s: bad_pkt: size %u, properties %u\n",
+			__func__, pkt->size, pkt->num_properties);
 		return;
 	}
 	str_image_version = (u8 *)&pkt->rg_property_data[1];
@@ -573,8 +577,15 @@ static int hfi_process_sys_property_info(u32 device_id,
 {
 	struct cvp_hfi_msg_sys_property_info_packet *pkt =
 			(struct cvp_hfi_msg_sys_property_info_packet *)hdr;
+	const size_t min_pkt_size =
+		offsetof(struct cvp_hfi_msg_sys_property_info_packet,
+			rg_property_data) + sizeof(pkt->rg_property_data[0]);
+
 	if (!pkt) {
 		dprintk(CVP_ERR, "%s: invalid param\n", __func__);
+		return -EINVAL;
+	} else if (pkt->size < min_pkt_size) {
+		dprintk(CVP_ERR, "%s: bad_pkt_size %u\n", __func__, pkt->size);
 		return -EINVAL;
 	} else if (pkt->size > sizeof(*pkt)) {
 		dprintk(CVP_ERR,

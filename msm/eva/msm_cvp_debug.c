@@ -440,7 +440,8 @@ struct dentry *msm_cvp_debugfs_init_core(struct msm_cvp_core *core,
 		dprintk(CVP_ERR, "debugfs_create_file: clock_rate fail\n");
 		goto failed_create_dir;
 	}
-	if (!debugfs_create_file("dsp_debug_level", 0644, dir,
+	if (core->resources.dsp_enabled &&
+		!debugfs_create_file("dsp_debug_level", 0644, dir,
 			NULL, &dsp_debug_fops)) {
 		dprintk(CVP_ERR, "debugfs_create: dsp_debug_level fail\n");
 		goto failed_create_dir;

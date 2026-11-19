@@ -5,6 +5,7 @@
 
 #include <asm/memory.h>
 #include <linux/coresight-stm.h>
+#include <linux/string.h>
 #include <linux/delay.h>
 #include <linux/devfreq.h>
 #include <linux/hash.h>
@@ -15,14 +16,16 @@
 #include <linux/pm_qos.h>
 #include <linux/regulator/consumer.h>
 #include <linux/slab.h>
+#include <linux/stddef.h>
 #include <linux/workqueue.h>
 #include <linux/platform_device.h>
 #include <linux/soc/qcom/llcc-qcom.h>
-#include <linux/qcom_scm.h>
+#include <linux/firmware/qcom/qcom_scm.h>
 #include <linux/soc/qcom/smem.h>
 #include <linux/dma-mapping.h>
 #include <linux/reset.h>
 #include <linux/pm_wakeup.h>
+#include <linux/version.h>
 #include "hfi_packetization.h"
 #include "msm_cvp_debug.h"
 #include "cvp_core_hfi.h"
@@ -230,7 +233,7 @@ static int __dsp_suspend(struct iris_hfi_device *device, bool force, u32 flags)
 	int rc;
 	struct cvp_hal_session *temp;
 
-	if (msm_cvp_dsp_disable)
+	if (!device->res->dsp_enabled || msm_cvp_dsp_disable)
 		return 0;
 
 	list_for_each_entry(temp, &device->sess_head, list) {
@@ -263,7 +266,7 @@ static int __dsp_resume(struct iris_hfi_device *device, u32 flags)
 {
 	int rc;
 
-	if (msm_cvp_dsp_disable)
+	if (!device->res->dsp_enabled || msm_cvp_dsp_disable)
 		return 0;
 
 	dprintk(CVP_DSP, "%s: resume dsp\n", __func__);
@@ -283,7 +286,7 @@ static int __dsp_shutdown(struct iris_hfi_device *device, u32 flags)
 {
 	int rc;
 
-	if (msm_cvp_dsp_disable)
+	if (!device->res->dsp_enabled || msm_cvp_dsp_disable)
 		return 0;
 
 	dprintk(CVP_DSP, "%s: shutdown dsp\n", __func__);
@@ -1022,6 +1025,9 @@ static inline int __boot_firmware(struct iris_hfi_device *device)
 		dprintk(CVP_ERR, "fail to power off CORE during resume\n");
 
 	ctrl_init_val = BIT(0);
+	/* Match Maili: tell firmware that no DSP queues are configured. */
+	if (!device->res->dsp_enabled)
+		ctrl_init_val |= BIT(1);
 	__write_register(device, CVP_CTRL_INIT, ctrl_init_val);
 	while (!ctrl_status && count < max_tries) {
 		ctrl_status = __read_register(device, CVP_CTRL_STATUS);
@@ -1452,7 +1458,8 @@ static void __interface_queues_release(struct iris_hfi_device *device)
 	unsigned long mem_map_table_base_addr;
 	struct context_bank_info *cb;
 
-	__interface_dsp_queues_release(device);
+	if (device->res->dsp_enabled)
+		__interface_dsp_queues_release(device);
 
 	if (device->qdss.align_virtual_addr) {
 		qdss = (struct cvp_hfi_mem_map_table *)
@@ -1504,6 +1511,12 @@ static void __interface_queues_release(struct iris_hfi_device *device)
 	device->mem_addr.align_device_addr = 0;
 }
 
+static int cvp_iommu_map(struct iommu_domain *domain, unsigned long iova,
+	phys_addr_t paddr, size_t size, int prot)
+{
+	return iommu_map(domain, iova, paddr, size, prot, 0);
+}
+
 static int __get_qdss_iommu_virtual_addr(struct iris_hfi_device *dev,
 		struct cvp_hfi_mem_map *mem_map,
 		struct iommu_domain *domain)
@@ -1519,7 +1532,7 @@ static int __get_qdss_iommu_virtual_addr(struct iris_hfi_device *dev,
 
 	for (i = 0; i < num_entries; i++) {
 		if (domain) {
-			rc = iommu_map(domain, iova,
+			rc = cvp_iommu_map(domain, iova,
 					qdss_addr_tbl[i].start,
 					qdss_addr_tbl[i].size,
 					IOMMU_READ | IOMMU_WRITE);
@@ -1604,7 +1617,7 @@ static void __hfi_queue_init(struct iris_hfi_device *dev)
 			dev->iface_q_table.align_virtual_addr;
 	q_tbl_hdr->qtbl_version = 0;
 	q_tbl_hdr->device_addr = (void *)dev;
-	strlcpy(q_tbl_hdr->name, "msm_cvp", sizeof(q_tbl_hdr->name));
+	strscpy(q_tbl_hdr->name, "msm_cvp", sizeof(q_tbl_hdr->name));
 	q_tbl_hdr->qtbl_size = CVP_IFACEQ_TABLE_SIZE;
 	q_tbl_hdr->qtbl_qhdr0_offset =
 				sizeof(struct cvp_hfi_queue_table_header);
@@ -1751,10 +1764,12 @@ sfr_init:
 	}
 
 dsp_hfi_queue_init:
-	rc = __interface_dsp_queues_init(dev);
-	if (rc) {
-		dprintk(CVP_ERR, "dsp_queues_init failed\n");
-		goto fail_alloc_queue;
+	if (dev->res->dsp_enabled) {
+		rc = __interface_dsp_queues_init(dev);
+		if (rc) {
+			dprintk(CVP_ERR, "dsp_queues_init failed\n");
+			goto fail_alloc_queue;
+		}
 	}
 
 	__setup_ucregion_memory_map(dev);
@@ -2030,7 +2045,8 @@ static int iris_hfi_core_init(void *device)
 pm_qos_bail:
 	mutex_unlock(&dev->lock);
 
-	cvp_dsp_send_hfi_queue();
+	if (dev->res->dsp_enabled)
+		cvp_dsp_send_hfi_queue();
 
 	pm_relax(dev->res->pdev->dev.parent);
 	dprintk(CVP_CORE, "Core inited successfully\n");
@@ -2728,18 +2744,6 @@ static void __flush_debug_queue(struct iris_hfi_device *device, u8 *packet)
 		log_level = CVP_ERR;
 	}
 
-#define SKIP_INVALID_PKT(pkt_size, payload_size, pkt_hdr_size) ({ \
-		if (pkt_size < pkt_hdr_size || \
-			payload_size < MIN_PAYLOAD_SIZE || \
-			payload_size > \
-			(pkt_size - pkt_hdr_size + sizeof(u8))) { \
-			dprintk(CVP_ERR, \
-				"%s: invalid msg size - %d\n", \
-				__func__, pkt->msg_size); \
-			continue; \
-		} \
-	})
-
 	while (!__iface_dbgq_read(device, packet)) {
 		struct cvp_hfi_packet_header *pkt =
 			(struct cvp_hfi_packet_header *) packet;
@@ -2753,9 +2757,26 @@ static void __flush_debug_queue(struct iris_hfi_device *device, u8 *packet)
 		if (pkt->packet_type == HFI_MSG_SYS_DEBUG) {
 			struct cvp_hfi_msg_sys_debug_packet *pkt =
 				(struct cvp_hfi_msg_sys_debug_packet *) packet;
+			/* The payload byte and tail padding are not header bytes. */
+			const size_t msg_offset =
+				offsetof(struct cvp_hfi_msg_sys_debug_packet,
+					rg_msg_data);
+			char *msg;
 
-			SKIP_INVALID_PKT(pkt->size,
-				pkt->msg_size, sizeof(*pkt));
+			if (pkt->size < msg_offset) {
+				dprintk(CVP_ERR, "%s: invalid debug packet size %u\n",
+					__func__, pkt->size);
+				continue;
+			}
+			if (pkt->msg_size < MIN_PAYLOAD_SIZE ||
+				pkt->msg_size > pkt->size - msg_offset) {
+				dprintk(CVP_ERR,
+					"%s: invalid debug msg size %u, packet %u, payload %zu\n",
+					__func__, pkt->msg_size, pkt->size,
+					pkt->size - msg_offset);
+				continue;
+			}
+			msg = (char *)packet + msg_offset;
 
 			/*
 			 * All fw messages starts with new line character. This
@@ -2764,11 +2785,10 @@ static void __flush_debug_queue(struct iris_hfi_device *device, u8 *packet)
 			 * from the message fixes this to print it in a single
 			 * line.
 			 */
-			pkt->rg_msg_data[pkt->msg_size-1] = '\0';
-			dprintk(log_level, "%s", &pkt->rg_msg_data[1]);
+			msg[pkt->msg_size - 1] = '\0';
+			dprintk(log_level, "%s", msg + 1);
 		}
 	}
-#undef SKIP_INVALID_PKT
 
 	if (local_packet)
 		kfree(packet);
@@ -3248,8 +3268,7 @@ static int __init_bus(struct iris_hfi_device *device)
 		WARN(dev_get_drvdata(bus->dev), "%s's drvdata already set\n",
 				dev_name(bus->dev));
 		dev_set_drvdata(bus->dev, device);
-		bus->client = icc_get(&device->res->pdev->dev,
-				bus->master, bus->slave);
+		bus->client = of_icc_get(bus->dev, bus->name);
 		if (IS_ERR_OR_NULL(bus->client)) {
 			rc = PTR_ERR(bus->client) ?: -EBADHANDLE;
 			dprintk(CVP_ERR, "Failed to register bus %s: %d\n",
@@ -3519,7 +3538,7 @@ static int __enable_regulator(struct iris_hfi_device *device,
 		return 0;
 	}
 
-	dprintk(CVP_ERR, "regulator %s not found\n");
+	dprintk(CVP_ERR, "regulator %s not found\n", name);
 	return -EINVAL;
 }
 
@@ -4596,7 +4615,7 @@ static int __initialize_packetization(struct iris_hfi_device *device)
 	return rc;
 }
 
-void __init_cvp_ops(struct iris_hfi_device *device)
+static void __init_cvp_ops(struct iris_hfi_device *device)
 {
 	device->vpu_ops = &iris2_ops;
 }

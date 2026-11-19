@@ -4,6 +4,8 @@
  * Copyright (c) 2023-2025, Qualcomm Innovation Center, Inc. All rights reserved.
  */
 
+#include <linux/string.h>
+#include <linux/vmalloc.h>
 #include "msm_cvp.h"
 #include "cvp_hfi.h"
 #include "cvp_core_hfi.h"
@@ -157,15 +159,15 @@ static int msm_cvp_session_process_hfi(
 	unsigned int in_offset,
 	unsigned int in_buf_num)
 {
-	int pkt_idx, pkt_type, rc = 0, i = 0;
+	int pkt_idx, pkt_type, rc = 0, unmap_rc, i;
 	struct cvp_hfi_device *hdev;
 	unsigned int offset = 0, buf_num = 0, signal;
 	struct cvp_session_queue *sq;
 	struct msm_cvp_inst *s;
 	bool is_config_pkt;
-	enum buf_map_type map_type = MAP_PERSIST;
+	enum buf_map_type map_type;
 	struct cvp_hfi_cmd_session_hdr *cmd_hdr;
-	uint32_t *fd_arr = NULL;
+	s32 *fd_arr = NULL;
 	struct cvp_buf_type *buf;
 
 	if (!inst || !inst->core || !in_pkt) {
@@ -239,46 +241,38 @@ static int msm_cvp_session_process_hfi(
 	cmd_hdr->client_data.kdata = pkt_idx;
 
 	if (map_type == MAP_PERSIST) {
-		fd_arr = vmalloc(sizeof(uint32_t) * in_buf_num);
-		if (!fd_arr) {
-			dprintk(CVP_ERR, "%s: fd array allocation failed\n", __func__);
-			rc = -ENOMEM;
-			goto exit;
-		} else {
-			memset((void *)fd_arr, -1, sizeof(uint32_t) * in_buf_num);
+		if (buf_num) {
+			fd_arr = vmalloc_array(buf_num, sizeof(*fd_arr));
+			if (!fd_arr) {
+				dprintk(CVP_ERR, "%s: fd array allocation failed\n", __func__);
+				rc = -ENOMEM;
+				goto exit;
+			}
+			memset(fd_arr, -1, sizeof(*fd_arr) * buf_num);
 		}
-		rc = msm_cvp_map_user_persist(inst, in_pkt, offset, buf_num, fd_arr);
-	}
-	else if (map_type == UNMAP_PERSIST) {
+		rc = msm_cvp_map_user_persist(inst, in_pkt, offset, buf_num,
+				fd_arr);
+	} else if (map_type == UNMAP_PERSIST) {
 		rc = msm_cvp_unmap_user_persist(inst, in_pkt, offset, buf_num);
-	}
-	else {
+	} else {
 		rc = msm_cvp_map_frame(inst, in_pkt, offset, buf_num);
 	}
 
-	if (rc)
+	if (rc) {
+		if (map_type == MAP_PERSIST)
+			goto unmap_persist;
 		goto exit;
+	}
 
 	rc = call_hfi_op(hdev, session_send, (void *)inst->session, in_pkt);
 	if (rc) {
 		dprintk(CVP_ERR,
 			"%s: Failed in call_hfi_op %d, %x\n",
 			__func__, in_pkt->pkt_data[0], in_pkt->pkt_data[1]);
-			if (map_type == MAP_FRAME) {
-				msm_cvp_unmap_frame(inst, cmd_hdr->client_data.kdata);
-			} else if (map_type == MAP_PERSIST) {
-				offset = in_offset;
-				for (i = 0; i < in_buf_num; i++) {
-					// Update the in_pkt s.t iova is replaced back with fd
-					buf = (struct cvp_buf_type *)&in_pkt->pkt_data[offset];
-					offset += sizeof(*buf) >> 2;
-					if (!buf->size || fd_arr[i] < 0)
-						continue;
-					buf->fd = fd_arr[i];
-				}
-				rc = msm_cvp_unmap_user_persist(inst,
-						in_pkt, in_offset, in_buf_num);
-			}
+		if (map_type == MAP_FRAME)
+			msm_cvp_unmap_frame(inst, cmd_hdr->client_data.kdata);
+		else if (map_type == MAP_PERSIST)
+			goto unmap_persist;
 		goto exit;
 	}
 
@@ -286,10 +280,26 @@ static int msm_cvp_session_process_hfi(
 		dprintk(CVP_ERR, "%s signal %d from UMD is not HAL_NO_RESP\n",
 			__func__, signal);
 
+	goto exit;
+
+unmap_persist:
+	/* Undo only the mappings completed by this packet. */
+	for (i = 0; i < buf_num; i++) {
+		buf = (struct cvp_buf_type *)&in_pkt->pkt_data[offset];
+		if (fd_arr[i] >= 0) {
+			buf->fd = fd_arr[i];
+			unmap_rc = msm_cvp_unmap_user_persist(inst, in_pkt,
+					offset, 1);
+			if (unmap_rc)
+				dprintk(CVP_ERR,
+					"%s: persist buf %d rollback failed: %d\n",
+					__func__, i, unmap_rc);
+		}
+		offset += sizeof(*buf) >> 2;
+	}
 exit:
+	vfree(fd_arr);
 	cvp_put_inst(inst);
-		if (map_type == MAP_PERSIST)
-		vfree(fd_arr);
 	return rc;
 }
 
@@ -347,7 +357,7 @@ static int cvp_readjust_clock(struct msm_cvp_core *core,
 
 	core->curr_freq = ((avg_cycles * core->dyn_clk.sum_fps[i]) << 1)/3;
 	dprintk(CVP_PWR,
-		"%s - cycles tot %u, avg %u. sum_fps %u, cur_freq %u\n",
+		"%s - cycles tot %u, avg %u. sum_fps %u, cur_freq %lu\n",
 		__func__,
 		core->dyn_clk.cycle[i].total,
 		avg_cycles,
@@ -372,19 +382,19 @@ static int cvp_readjust_clock(struct msm_cvp_core *core,
 
 	if (core->orig_core_sum > core->curr_freq) {
 		dprintk(CVP_PWR,
-			"%s - %d - Cancel readjust, core %u, freq %u\n",
+			"%s - %d - Cancel readjust, core %lu, freq %lu\n",
 			__func__, i, core->orig_core_sum, core->curr_freq);
 		core->curr_freq = tmp;
 		return rc;
 	}
 
 	dprintk(CVP_PWR,
-			"%s:%d - %d - Readjust to %u\n",
+			"%s:%d - %d - Readjust to %lu\n",
 			__func__, __LINE__, i, core->curr_freq);
 	rc = msm_cvp_set_clocks(core);
 	if (rc) {
 		dprintk(CVP_ERR,
-			"Failed to set clock rate %u: %d %s\n",
+			"Failed to set clock rate %lu: %d %s\n",
 			core->curr_freq, rc, __func__);
 		core->curr_freq = tmp;
 	} else {
@@ -397,7 +407,7 @@ static int cvp_readjust_clock(struct msm_cvp_core *core,
 			((lo_freq*3)>>1)/core->dyn_clk.sum_fps[i] : 0;
 
 		dprintk(CVP_PWR,
-			"%s - Readjust clk to %u. New lim [%d] hi %u lo %u\n",
+			"%s - Readjust clk to %lu. New lim [%d] hi %u lo %u\n",
 			__func__, core->curr_freq, i,
 			core->dyn_clk.hi_ctrl_lim[i],
 			core->dyn_clk.lo_ctrl_lim[i]);
@@ -551,7 +561,7 @@ static int cvp_fence_proc(struct msm_cvp_inst *inst,
 				clock_check = true;
 			}
 		} else {
-			dprintk(CVP_WARN, "dcvs is disabled, %d != %d + %d\n",
+			dprintk(CVP_WARN, "dcvs is disabled, %u != %zu + %zu\n",
 				hdr.size, sizeof(struct cvp_hfi_msg_session_hdr_ext),
 				sizeof(struct cvp_hfi_buf_type));
 		}
@@ -701,6 +711,13 @@ static int msm_cvp_session_process_hfi_fence(struct msm_cvp_inst *inst,
 		return -EINVAL;
 	}
 
+#ifndef CVP_SYNX_ENABLED
+	if (arg->data.hfi_synx_pkt.fc.num_fences) {
+		dprintk(CVP_ERR, "%s: synx fences are disabled\n", __func__);
+		return -EOPNOTSUPP;
+	}
+#endif
+
 	s = cvp_get_inst_validate(inst->core, inst);
 	if (!s)
 		return -ECONNRESET;
@@ -745,6 +762,7 @@ static int msm_cvp_session_process_hfi_fence(struct msm_cvp_inst *inst,
 
 	if (is_config_pkt)
 		pr_info(CVP_DBG_TAG "inst %pK config %s\n",
+			get_debug_level_str(CVP_INFO),
 			inst, cvp_hfi_defs[idx].name);
 
 	rc = msm_cvp_map_frame(inst, (struct eva_kmd_hfi_packet *)pkt, offset,
@@ -980,12 +998,12 @@ static int adjust_bw_freqs(void)
 	min_bw = max_bw/10;
 
 	aggregate_power_update(core, &nrt_pwr, &rt_pwr, cvp_max_rate);
-	dprintk(CVP_PROF, "PwrUpdate nrt %u %u rt %u %u\n",
+	dprintk(CVP_PROF, "PwrUpdate nrt %lu %lu rt %lu %lu\n",
 		nrt_pwr.core_sum, nrt_pwr.op_core_sum,
 		rt_pwr.core_sum, rt_pwr.op_core_sum);
 
 	if (rt_pwr.core_sum > cvp_max_rate) {
-		dprintk(CVP_WARN, "%s clk vote out of range %lld\n",
+		dprintk(CVP_WARN, "%s clk vote out of range %lu\n",
 			__func__, rt_pwr.core_sum);
 		return -ENOTSUPP;
 	}
@@ -1013,7 +1031,7 @@ static int adjust_bw_freqs(void)
 	bw_sum = (bw_sum > max_bw) ? max_bw : bw_sum;
 	bw_sum = (bw_sum < min_bw) ? min_bw : bw_sum;
 
-	dprintk(CVP_PROF, "%s %lld %lld\n", __func__,
+	dprintk(CVP_PROF, "%s %lu %lu\n", __func__,
 		core_sum, bw_sum);
 	if (!cl->has_scaling) {
 		dprintk(CVP_ERR, "Cannot scale CVP clock\n");
@@ -1026,7 +1044,7 @@ static int adjust_bw_freqs(void)
 	rc = msm_cvp_set_clocks(core);
 	if (rc) {
 		dprintk(CVP_ERR,
-			"Failed to set clock rate %u %s: %d %s\n",
+			"Failed to set clock rate %lu %s: %d %s\n",
 			core_sum, cl->name, rc, __func__);
 		core->curr_freq = tmp;
 		return rc;
@@ -1582,7 +1600,7 @@ static int cvp_drain_fence_sched_list(struct msm_cvp_inst *inst)
 	mutex_unlock(&q->lock);
 	wait_time = count * CVP_MAX_WAIT_TIME * 1000;
 
-	dprintk(CVP_SYNX, "%s: wait %d us for %d fence command\n",
+	dprintk(CVP_SYNX, "%s: wait %lu us for %d fence command\n",
 			__func__, wait_time, count);
 
 	count = 0;
@@ -1700,7 +1718,7 @@ static int cvp_flush_all(struct msm_cvp_inst *inst)
 	if (!s)
 		return -ECONNRESET;
 
-	dprintk(CVP_SESS, "session %llx (%#x)flush all starts\n",
+	dprintk(CVP_SESS, "session %pK (%#x)flush all starts\n",
 			inst, hash32_ptr(inst->session));
 	q = &inst->fence_cmd_queue;
 	hdev = inst->core->device;

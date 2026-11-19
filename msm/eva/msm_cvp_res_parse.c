@@ -4,6 +4,8 @@
  */
 
 #include <linux/iommu.h>
+#include <linux/qcom-iommu-util.h>
+#include <linux/string.h>
 #include <linux/of.h>
 #include <linux/slab.h>
 #include <linux/sort.h>
@@ -429,7 +431,8 @@ static int msm_cvp_populate_bus(struct device *dev,
 	temp_table = krealloc(buses->bus_tbl, sizeof(*temp_table) *
 			(buses->count + 1), GFP_KERNEL);
 	if (!temp_table) {
-		dprintk(CVP_ERR, "%s: Failed to allocate memory", __func__);
+		dprintk(CVP_ERR, "%s: Failed to allocate bus table for %pOF\n",
+			__func__, dev->of_node);
 		rc = -ENOMEM;
 		goto err_bus;
 	}
@@ -439,37 +442,44 @@ static int msm_cvp_populate_bus(struct device *dev,
 
 	memset(bus, 0x0, sizeof(struct bus_info));
 
-	rc = of_property_read_string(dev->of_node, "label", &temp_name);
+	rc = of_property_read_string(dev->of_node, "interconnect-names", &temp_name);
 	if (rc) {
-		dprintk(CVP_ERR, "'label' not found in node\n");
+		dprintk(CVP_ERR,
+			"%pOF: 'interconnect-names' missing or invalid: %d\n",
+			dev->of_node, rc);
 		goto err_bus;
 	}
 	/* need a non-const version of name, hence copying it over */
 	bus->name = devm_kstrdup(dev, temp_name, GFP_KERNEL);
 	if (!bus->name) {
+		dprintk(CVP_ERR, "%pOF: Failed to allocate bus name %s\n",
+			dev->of_node, temp_name);
 		rc = -ENOMEM;
 		goto err_bus;
 	}
 
-	rc = of_property_read_u32(dev->of_node, "qcom,bus-master",
-			&bus->master);
-	if (rc) {
-		dprintk(CVP_ERR, "'qcom,bus-master' not found in node\n");
-		goto err_bus;
-	}
+	/* Legacy numeric IDs are only retained for diagnostic logging. */
+	if (of_property_read_u32(dev->of_node, "qcom,bus-master", &bus->master))
+		dprintk(CVP_CORE, "Bus %s: optional 'qcom,bus-master' missing or invalid\n",
+			bus->name);
+	else
+		dprintk(CVP_CORE, "Bus %s: legacy master ID %u\n",
+			bus->name, bus->master);
 
-	rc = of_property_read_u32(dev->of_node, "qcom,bus-slave", &bus->slave);
-	if (rc) {
-		dprintk(CVP_ERR, "'qcom,bus-slave' not found in node\n");
-		goto err_bus;
-	}
+	if (of_property_read_u32(dev->of_node, "qcom,bus-slave", &bus->slave))
+		dprintk(CVP_CORE, "Bus %s: optional 'qcom,bus-slave' missing or invalid\n",
+			bus->name);
+	else
+		dprintk(CVP_CORE, "Bus %s: legacy slave ID %u\n",
+			bus->name, bus->slave);
 
 	rc = of_property_read_string(dev->of_node, "qcom,bus-governor",
 			&bus->governor);
 	if (rc) {
 		rc = 0;
 		dprintk(CVP_CORE,
-				"'qcom,bus-governor' not found, default to performance governor\n");
+			"Bus %s: 'qcom,bus-governor' missing or invalid, default to performance governor\n",
+			bus->name);
 		bus->governor = PERF_GOV;
 	}
 
@@ -481,7 +491,8 @@ static int msm_cvp_populate_bus(struct device *dev,
 	if (rc) {
 		rc = 0;
 		dprintk(CVP_CORE,
-				"'qcom,range' not found defaulting to <0 INT_MAX>\n");
+			"Bus %s: 'qcom,bus-range-kbps' missing or invalid, default to <0 INT_MAX>\n",
+			bus->name);
 		range[0] = 0;
 		range[1] = INT_MAX;
 	}
@@ -491,8 +502,10 @@ static int msm_cvp_populate_bus(struct device *dev,
 
 	buses->count++;
 	bus->dev = dev;
-	dprintk(CVP_CORE, "Found bus %s [%d->%d] with governor %s\n",
-			bus->name, bus->master, bus->slave, bus->governor);
+	dprintk(CVP_CORE,
+		"Found bus %s at %pOF with governor %s, range [%u, %u] kbps\n",
+		bus->name, dev->of_node, bus->governor,
+		bus->range[0], bus->range[1]);
 err_bus:
 	return rc;
 }
@@ -571,7 +584,7 @@ static int msm_cvp_load_regulator_table(
 					"Failed to alloc memory for regulator name\n");
 			goto err_reg_name_alloc;
 		}
-		strlcpy(rinfo->name, domains_property->name,
+		strscpy(rinfo->name, domains_property->name,
 			(supply - domains_property->name) + 1);
 
 		rinfo->has_hw_power_collapse = of_property_read_bool(
@@ -830,8 +843,11 @@ int cvp_read_platform_resources_from_dt(
 	res->register_base = kres ? kres->start : -1;
 	res->register_size = kres ? (kres->end + 1 - kres->start) : -1;
 
-	kres = platform_get_resource(pdev, IORESOURCE_IRQ, 0);
-	res->irq = kres ? kres->start : -1;
+	res->irq = platform_get_irq(pdev, 0);
+	if (res->irq < 0)
+		return res->irq;
+
+	dprintk(CVP_CORE, "%s: irq = %d\n", __func__, res->irq);
 
 	rc = msm_cvp_load_subcache_info(res);
 	if (rc)
@@ -908,8 +924,7 @@ err_load_reg_table:
 static int msm_cvp_setup_context_bank(struct msm_cvp_platform_resources *res,
 		struct context_bank_info *cb, struct device *dev)
 {
-	int rc = 0;
-	struct bus_type *bus;
+	const struct bus_type *bus;
 
 	if (!dev || !cb || !res) {
 		dprintk(CVP_ERR,
@@ -921,8 +936,7 @@ static int msm_cvp_setup_context_bank(struct msm_cvp_platform_resources *res,
 	bus = cb->dev->bus;
 	if (IS_ERR_OR_NULL(bus)) {
 		dprintk(CVP_ERR, "%s - failed to get bus type\n", __func__);
-		rc = PTR_ERR(bus) ?: -ENODEV;
-		goto remove_cb;
+		return PTR_ERR(bus) ?: -ENODEV;
 	}
 
 	/*
@@ -930,9 +944,12 @@ static int msm_cvp_setup_context_bank(struct msm_cvp_platform_resources *res,
 	 * iommu mapping returns one mapping (which is required for partial
 	 * cache operations)
 	 */
-	if (!dev->dma_parms)
+	if (!dev->dma_parms) {
 		dev->dma_parms =
 			devm_kzalloc(dev, sizeof(*dev->dma_parms), GFP_KERNEL);
+		if (!dev->dma_parms)
+			return -ENOMEM;
+	}
 	dma_set_max_seg_size(dev, DMA_BIT_MASK(32));
 	dma_set_seg_boundary(dev, DMA_BIT_MASK(64));
 
@@ -942,13 +959,10 @@ static int msm_cvp_setup_context_bank(struct msm_cvp_platform_resources *res,
 		cb->name, cb->buffer_type, cb->is_secure, cb->addr_range.start,
 		cb->addr_range.size, cb->dev);
 
-	return rc;
-
-remove_cb:
-	return rc;
+	return 0;
 }
 
-int msm_cvp_smmu_fault_handler(struct iommu_domain *domain,
+static int msm_cvp_smmu_fault_handler(struct iommu_domain *domain,
 		struct device *dev, unsigned long iova, int flags, void *token)
 {
 	struct msm_cvp_core *core = token;
@@ -993,6 +1007,7 @@ static int msm_cvp_populate_context_bank(struct device *dev,
 	int rc = 0;
 	struct context_bank_info *cb = NULL;
 	struct device_node *np = NULL;
+	u32 addr_range[2];
 
 	if (!dev || !core) {
 		dprintk(CVP_ERR, "%s - invalid inputs\n", __func__);
@@ -1013,20 +1028,23 @@ static int msm_cvp_populate_context_bank(struct device *dev,
 	if (rc) {
 		dprintk(CVP_CORE,
 			"Failed to read cb label from device tree\n");
-		rc = 0;
-	}
-
-	dprintk(CVP_CORE, "%s: context bank has name %s\n", __func__, cb->name);
-	rc = of_property_read_u32_array(np, "qcom,iommu-dma-addr-pool",
-			(u32 *)&cb->addr_range, 2);
-	if (rc) {
-		dprintk(CVP_ERR,
-			"Could not read addr pool for context bank : %s %d\n",
-			cb->name, rc);
 		goto err_setup_cb;
 	}
 
-	cb->is_secure = of_property_read_bool(np, "qcom,iommu-vmid");
+	dprintk(CVP_CORE, "%s: context bank has name %s\n", __func__, cb->name);
+	/* Read EVA's validation range; memory-region sets IOMMU reservations. */
+	rc = of_property_read_u32_array(np, "qcom,iommu-dma-addr-pool",
+			addr_range, ARRAY_SIZE(addr_range));
+	if (rc) {
+		dprintk(CVP_ERR,
+			"Could not read addr pool for context bank %s: %d\n",
+			cb->name, rc);
+		goto err_setup_cb;
+	}
+	cb->addr_range.start = addr_range[0];
+	cb->addr_range.size = addr_range[1];
+
+	cb->is_secure = of_property_present(np, "qcom,iommu-vmid");
 	dprintk(CVP_CORE, "context bank %s : secure = %d\n",
 			cb->name, cb->is_secure);
 
@@ -1055,7 +1073,7 @@ static int msm_cvp_populate_context_bank(struct device *dev,
 		goto err_setup_cb;
 	}
 
-	iommu_set_fault_handler(cb->domain,
+	qcom_iommu_set_fault_handler(cb->domain,
 		msm_cvp_smmu_fault_handler, (void *)core);
 
 	return 0;
