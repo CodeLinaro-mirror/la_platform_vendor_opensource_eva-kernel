@@ -1694,6 +1694,14 @@ fail_dma_alloc:
 
 static void __interface_queues_release(struct iris_hfi_device *device)
 {
+#ifdef CVP_SW_DBG_BUF_ENABLED
+	struct msm_cvp_core *core = cvp_driver->cvp_core;
+
+	if (!core)
+		dprintk(CVP_ERR, "%s: Core is null\n", __func__);
+	else
+		mutex_destroy(&core->kmd_dbg.dbg_lock);
+#endif
 #ifdef CONFIG_EVA_TVM
 	int i;
 	struct cvp_hfi_mem_map_table *qdss;
@@ -1701,9 +1709,6 @@ static void __interface_queues_release(struct iris_hfi_device *device)
 	int num_entries = device->res->qdss_addr_set.count;
 	unsigned long mem_map_table_base_addr;
 	struct context_bank_info *cb;
-#ifdef CVP_SW_DBG_BUF_ENABLED
-	struct msm_cvp_core *core = NULL;
-#endif
 
 	if (device->qdss.align_virtual_addr) {
 		qdss = (struct cvp_hfi_mem_map_table *)
@@ -1735,9 +1740,6 @@ static void __interface_queues_release(struct iris_hfi_device *device)
 
 	__smem_free(device, &device->iface_q_table.mem_data);
 	__smem_free(device, &device->sfr.mem_data);
-#ifdef CVP_SW_DBG_BUF_ENABLED
-	__smem_free(device, &device->sw_dbg_buf.mem_data);
-#endif
 	for (i = 0; i < CVP_IFACEQ_NUMQ; i++) {
 		device->iface_queues[i].q_hdr = NULL;
 		device->iface_queues[i].q_array.align_virtual_addr = NULL;
@@ -1752,15 +1754,6 @@ static void __interface_queues_release(struct iris_hfi_device *device)
 
 	device->sfr.align_virtual_addr = NULL;
 	device->sfr.align_device_addr = 0;
-#ifdef CVP_SW_DBG_BUF_ENABLED
-	device->sw_dbg_buf.align_virtual_addr = NULL;
-	device->sw_dbg_buf.align_device_addr = 0;
-	core = cvp_driver->cvp_core;
-	if (!core)
-		dprintk(CVP_ERR, "%s: Core is null\n", __func__);
-	else
-		mutex_destroy(&core->kmd_dbg.dbg_lock);
-#endif
 	device->mem_addr.align_virtual_addr = NULL;
 	device->mem_addr.align_device_addr = 0;
 #endif
@@ -1987,48 +1980,16 @@ sfr_init:
 	__sfr_init(dev);
 #ifdef CVP_SW_DBG_BUF_ENABLED
 	core = cvp_driver->cvp_core;
-	if (dev->sw_dbg_buf.align_virtual_addr) {
-		memset((void *)dev->sw_dbg_buf.align_virtual_addr,
-				0, ALIGNED_SW_DBG_BUF_SIZE);
-		if (core) {
-			core->kmd_dbg.kmd_sess_cnt = 0;
-			core->kmd_dbg.kmd_queue_dump_cnt = 0;
-			memset(&(core->kmd_trace.kmd_buf), 0,
-				(sizeof(struct eva_kmd_buf) * DBG_BUF_CNT));
-			memset(&(core->kmd_trace.kmd_session), 0,
-				(sizeof(struct eva_kmd_session) * TRACE_SESS_SIZE));
-			memset(core->kmd_trace.kmd_debug_log.log, 0,
-				sizeof(struct cvp_debug_log));
-			memset(&(core->kmd_trace.kmd_debug_log.smmu_debug), 0,
-				sizeof(struct eva_smmu_debug));
-		}
-	} else {
-		rc = __smem_alloc(dev, mem_addr, ALIGNED_SW_DBG_BUF_SIZE, 1,
-				SMEM_UNCACHED, O_RDWR | O_CLOEXEC);
-		if (rc) {
-			dprintk(CVP_WARN, "sfr_alloc_fail: sw_dbg_buf not will work\n");
-			dev->sw_dbg_buf.align_device_addr = 0;
-		} else {
-			dev->sw_dbg_buf.align_device_addr = mem_addr->align_device_addr;
-			dev->sw_dbg_buf.align_virtual_addr = mem_addr->align_virtual_addr;
-			dev->sw_dbg_buf.mem_size = ALIGNED_SW_DBG_BUF_SIZE;
-			dev->sw_dbg_buf.mem_data = mem_addr->mem_data;
-			if (core) {
-				mutex_init(&core->kmd_dbg.dbg_lock);
-				core->kmd_dbg.kmd_buf_offset = 0;
-				core->kmd_dbg.kmd_buf_cnt = 0;
-				core->kmd_dbg.kmd_sess_cnt = 0;
-				core->kmd_dbg.kmd_queue_dump_cnt = 0;
-				memset(&(core->kmd_trace.kmd_buf), 0,
-					(sizeof(struct eva_kmd_buf) * DBG_BUF_CNT));
-				memset(&(core->kmd_trace.kmd_session), 0,
-					(sizeof(struct eva_kmd_session) * TRACE_SESS_SIZE));
-				memset(core->kmd_trace.kmd_debug_log.log, 0,
-					sizeof(struct cvp_debug_log));
-				memset(&(core->kmd_trace.kmd_debug_log.smmu_debug), 0,
-					sizeof(struct eva_smmu_debug));
-			}
-		}
+	if (core) {
+		mutex_init(&core->kmd_dbg.dbg_lock);
+		core->kmd_dbg.kmd_sess_cnt = 0;
+		core->kmd_dbg.kmd_queue_dump_cnt = 0;
+		memset(&(core->kmd_trace.kmd_session), 0,
+			(sizeof(struct eva_kmd_session) * TRACE_SESS_SIZE));
+		memset(core->kmd_trace.kmd_debug_log.log, 0,
+			sizeof(struct cvp_debug_log));
+		memset(&(core->kmd_trace.kmd_debug_log.smmu_debug), 0,
+			sizeof(struct eva_smmu_debug));
 	}
 #endif
 
@@ -2604,7 +2565,14 @@ static int iris_hfi_core_release(void *dev)
 	__dsp_shutdown(device);
 
 	__disable_subcaches(device);
-	ipcc_iova = __read_register(device, CVP_MMAP_ADDR);
+	/*
+	 * Use the iova cached at map time instead of re-reading
+	 * CVP_MMAP_ADDR here: if the device is already powered off
+	 * (e.g. __resume() already tore it down after a boot failure),
+	 * the register read returns garbage and unmapping it warns in
+	 * the IOMMU driver.
+	 */
+	ipcc_iova = device->res->ipcc_reg_base_iova;
 	msm_cvp_unmap_ipcc_regs(ipcc_iova);
 	__unload_fw(device);
 	__hwfence_regs_unmap(device);
@@ -3472,58 +3440,44 @@ static int __power_collapse(struct iris_hfi_device *device, bool force)
 
 	__flush_debug_queue(device, device->raw_packet);
 
-	pc_ready = __read_register(device, CVP_CTRL_STATUS) &
-		CVP_CTRL_STATUS_PC_READY;
-	if (!pc_ready) {
+	wfi_status = __read_register(device,
+			CVP_WRAPPER_CPU_STATUS);
+	idle_status = __read_register(device,
+			CVP_CTRL_STATUS);
+	if (!(wfi_status & BIT(0))) {
+		dprintk(CVP_WARN,
+			"Wfi_status (%#x) bit not set\n",
+			wfi_status);
+	}
+	if (!(idle_status & BIT(30))) {
+		dprintk(CVP_WARN,
+			"Idle_status (%#x) bit not set\n",
+			idle_status);
+	}
+
+	rc = __prepare_pc(device);
+	if (rc) {
+		dprintk(CVP_WARN, "Failed PC %d\n", rc);
+		goto skip_power_off;
+	}
+
+	while (count < max_tries) {
 		wfi_status = __read_register(device,
 				CVP_WRAPPER_CPU_STATUS);
-		idle_status = __read_register(device,
+		pc_ready = __read_register(device,
 				CVP_CTRL_STATUS);
-		if (!(wfi_status & BIT(0))) {
-			dprintk(CVP_WARN,
-				"Skipping PC as wfi_status (%#x) bit not set\n",
-				wfi_status);
-			goto skip_power_off;
-		}
-		if (!(idle_status & BIT(30))) {
-			dprintk(CVP_WARN,
-				"Skipping PC as idle_status (%#x) bit not set\n",
-				idle_status);
-			goto skip_power_off;
-		}
+		if ((wfi_status & BIT(0)) && (pc_ready &
+			CVP_CTRL_STATUS_PC_READY))
+			break;
+		usleep_range(150, 250);
+		count++;
+	}
 
-		rc = __prepare_pc(device);
-		if (rc) {
-			dprintk(CVP_WARN, "Failed PC %d\n", rc);
-			goto skip_power_off;
-		}
-
-		while (count < max_tries) {
-			wfi_status = __read_register(device,
-					CVP_WRAPPER_CPU_STATUS);
-			pc_ready = __read_register(device,
-					CVP_CTRL_STATUS);
-			if ((wfi_status & BIT(0)) && (pc_ready &
-				CVP_CTRL_STATUS_PC_READY))
-				break;
-			usleep_range(150, 250);
-			count++;
-		}
-
-		if (count == max_tries) {
-			dprintk(CVP_ERR,
-				"Skip PC. Core is not ready (%#x, %#x)\n",
-				wfi_status, pc_ready);
-			goto skip_power_off;
-		}
-	} else {
-		wfi_status = __read_register(device, CVP_WRAPPER_CPU_STATUS);
-		if (!(wfi_status & BIT(0))) {
-			dprintk(CVP_WARN,
-				"Skip PC as wfi_status (%#x) bit not set\n",
-				wfi_status);
-			goto skip_power_off;
-		}
+	if (count == max_tries) {
+		dprintk(CVP_ERR,
+			"Skip PC. Core is not ready (%#x, %#x)\n",
+			wfi_status, pc_ready);
+		goto skip_power_off;
 	}
 
 	rc = __suspend(device);
@@ -5128,9 +5082,27 @@ static void power_off_iris2(struct iris_hfi_device *device)
 		current->pid, current->tgid, "pwr");
 }
 
+static void iris_hfi_boot_fail_work_handler(struct work_struct *work)
+{
+	struct msm_cvp_core *core;
+	struct msm_cvp_cb_cmd_done response = {0};
+	enum hal_command_response cmd = HAL_SYS_ERROR;
+
+	core = cvp_driver->cvp_core;
+	if (!core)
+		return;
+
+	dprintk(CVP_ERR, "Handling FW boot failure as a sys error\n");
+	response.device_id = 0;
+	handle_sys_error(cmd, (void *) &response);
+}
+
+static DECLARE_WORK(iris_hfi_boot_fail_work, iris_hfi_boot_fail_work_handler);
+
 int __resume(struct iris_hfi_device *device)
 {
 	int rc = 0;
+	u32 ctrl_status = 0;
 	struct msm_cvp_core *core;
 	CVPKERNEL_ATRACE_BEGIN("__resume");
 
@@ -5169,6 +5141,13 @@ int __resume(struct iris_hfi_device *device)
 	__setup_ucregion_memory_map(device);
 
 	/* RUMI: set CVP_CTRL_INIT register to disable synx in FW */
+
+	ctrl_status = __read_register(device, CVP_CTRL_STATUS);
+	if (ctrl_status) {
+		dprintk(CVP_WARN, "%s: CVP control status non-zero %x. Writing register to 0\n",
+			__func__, ctrl_status);
+		__write_register(device, CVP_CTRL_STATUS, 0x0);
+	}
 
 	/* Reboot the firmware */
 	rc = __tzbsp_set_cvp_state(TZ_SUBSYS_STATE_RESUME);
@@ -5209,6 +5188,16 @@ exit:
 	return rc;
 err_reset_core:
 	__tzbsp_set_cvp_state(TZ_SUBSYS_STATE_SUSPEND);
+	if (msm_cvp_fw_boot_recovery) {
+		/*
+		 * Following the same flow of core_init failure
+		 * to skip parallel processing of session_init
+		 */
+		__set_state(device, IRIS_STATE_DEINIT);
+		__unload_fw(device);
+		dprintk(CVP_ERR, "FW failed to boot on resume, scheduling sys error recovery\n");
+		queue_work(device->cvp_workq, &iris_hfi_boot_fail_work);
+	}
 err_set_cvp_state:
 	power_off_iris2(device);
 err_iris_power_on:

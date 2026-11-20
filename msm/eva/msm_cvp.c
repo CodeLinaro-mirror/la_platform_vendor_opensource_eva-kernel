@@ -1486,7 +1486,16 @@ int msm_cvp_session_stop(struct msm_cvp_inst *inst,
 	/* Send SESSION_STOP command */
 	ktid = atomic64_inc_return(&inst->core->kernel_trans_id);
 	ktid &= (FENCE_BIT - 1);
+	mutex_lock(&inst->lock);
+	if (!inst->session) {
+		mutex_unlock(&inst->lock);
+		dprintk(CVP_WARN, "%s: session already cleaned, session_id = %#x\n",
+				__func__, inst->sess_id);
+		rc = -ECONNRESET;
+		goto stop_thread;
+	}
 	rc = call_hfi_op(ops_tbl, session_stop, (void *)inst->session, ktid);
+	mutex_unlock(&inst->lock);
 	if (rc) {
 		dprintk(CVP_WARN, "%s: session stop failed rc %d\n",
 				__func__, rc);
@@ -1652,21 +1661,6 @@ static int msm_cvp_get_sysprop(struct msm_cvp_inst *inst,
 			break;
 		}
 #ifdef CVP_SW_DBG_BUF_ENABLED
-		case EVA_KMD_PROP_SW_DBG_BUF:
-		{
-			get_dma_buf(hfi->sw_dbg_buf.mem_data.dma_buf);
-			rc = dma_buf_fd(hfi->sw_dbg_buf.mem_data.dma_buf, O_RDWR | O_CLOEXEC);
-			if (rc < 0) {
-				dprintk(CVP_WARN, "Failed get sw_dbg_buf dma_buf fd %d\n", rc);
-				dma_buf_put(hfi->sw_dbg_buf.mem_data.dma_buf);
-				break;
-			}
-
-			props->prop_data[i].data = rc;
-
-			rc = 0;
-			break;
-		}
 		case EVA_KMD_PROP_SW_DBG_BUF_IDX:
 		{
 			list_for_each_entry(curr_inst, &inst->core->instances, list) {
@@ -1774,6 +1768,10 @@ int msm_cvp_set_sysprop_sess(struct msm_cvp_inst *inst,
 {
 	struct cvp_session_prop *session_prop;
 	int rc = 0;
+#ifdef CVP_SW_DBG_BUF_ENABLED
+	struct dma_buf *dma_buf;
+	struct cvp_dma_buf_vmap vmap = {0};
+#endif
 
 	session_prop = &inst->prop;
 
@@ -1815,6 +1813,36 @@ int msm_cvp_set_sysprop_sess(struct msm_cvp_inst *inst,
 								(u32 *)&(prop_array->data));
 			break;
 		}
+#ifdef CVP_SW_DBG_BUF_ENABLED
+		case EVA_KMD_PROP_SW_DBG_BUF:
+		{
+			dma_buf = msm_cvp_smem_get_dma_buf(prop_array->data);
+			if (!dma_buf) {
+				dprintk(CVP_ERR, "%s: msm_cvp_smem_get_dma_buf failed\n", __func__);
+				rc = -EINVAL;
+			} else {
+				rc = dma_buf_begin_cpu_access(dma_buf, DMA_BIDIRECTIONAL);
+				if (rc) {
+					dprintk(CVP_ERR, "Failed to begin CPU access: %d\n", rc);
+				} else {
+					rc = msm_cvp_dma_buf_vmap(dma_buf, &vmap);
+					if (rc || !vmap.vaddr) {
+						dprintk(CVP_ERR, "Failed to map buffer: %d\n", rc);
+						dma_buf_end_cpu_access(dma_buf, DMA_BIDIRECTIONAL);
+					} else {
+						eva_cmd_msg_queue_dump(vmap.vaddr);
+						eva_kmd_debug_log_dump(vmap.vaddr);
+						eva_kmd_session_dump_to_buf(vmap.vaddr);
+
+						msm_cvp_dma_buf_vunmap(dma_buf, &vmap);
+						dma_buf_end_cpu_access(dma_buf, DMA_BIDIRECTIONAL);
+					}
+				}
+				dma_buf_put(dma_buf);
+			}
+			break;
+		}
+#endif
 		default:
 			rc = -EFAULT;
 	}
@@ -2267,7 +2295,21 @@ int cvp_session_flush_all(struct msm_cvp_inst *inst)
 
 	ktid = atomic64_inc_return(&inst->core->kernel_trans_id);
 	ktid &= (FENCE_BIT - 1);
+	/*
+	 * inst->session is freed by msm_cvp_comm_session_clean() under
+	 * inst->lock, possibly from the closing thread. Hold the lock so
+	 * the HAL session cannot be freed while the flush is sent.
+	 */
+	mutex_lock(&inst->lock);
+	if (!inst->session) {
+		mutex_unlock(&inst->lock);
+		dprintk(CVP_WARN, "%s: session already cleaned, session_id = %#x\n",
+				__func__, inst->sess_id);
+		rc = -ECONNRESET;
+		goto exit;
+	}
 	rc = call_hfi_op(ops_tbl, session_flush, (void *)inst->session, ktid);
+	mutex_unlock(&inst->lock);
 	if (rc) {
 		dprintk(CVP_ERR, "%s: continue flush without fw. rc %d\n",
 		__func__, rc);

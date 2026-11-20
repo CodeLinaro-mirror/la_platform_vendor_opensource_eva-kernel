@@ -568,9 +568,6 @@ void handle_session_error(enum hal_command_response cmd, void *data)
 	unsigned long flags = 0;
 	enum cvp_session_state s_state;
 	enum cvp_session_errorcode s_ecode;
-#ifdef CVP_SW_DBG_BUF_ENABLED
-	struct msm_cvp_core *core = NULL;
-#endif
 
 	if (!response) {
 		dprintk(CVP_ERR,
@@ -606,14 +603,6 @@ void handle_session_error(enum hal_command_response cmd, void *data)
 #ifdef CVP_SW_DBG_BUF_ENABLED
 		if (msm_cvp_sw_dbg_buf_dump & BIT(0)) {
 			eva_kmd_session_dump(inst);
-			eva_kmd_debug_log_dump();
-			core = cvp_driver->cvp_core;
-			if (core) {
-				if (core->kmd_dbg.kmd_queue_dump_cnt == 0) {
-					eva_cmd_msg_queue_dump();
-					core->kmd_dbg.kmd_queue_dump_cnt++;
-				}
-			}
 		}
 #endif
 
@@ -718,11 +707,6 @@ void handle_session_timeout(struct msm_cvp_inst *inst, bool stop_required)
 #ifdef CVP_SW_DBG_BUF_ENABLED
 	if (msm_cvp_sw_dbg_buf_dump & BIT(0)) {
 		eva_kmd_session_dump(inst);
-		eva_kmd_debug_log_dump();
-		if (core->kmd_dbg.kmd_queue_dump_cnt == 0) {
-			eva_cmd_msg_queue_dump();
-			core->kmd_dbg.kmd_queue_dump_cnt++;
-		}
 	}
 #endif
 	spin_lock_irqsave(&inst->event_handler.lock, flags);
@@ -808,10 +792,6 @@ void handle_sys_error(enum hal_command_response cmd, void *data)
 		}
 	}
 
-	if (msm_cvp_sw_dbg_buf_dump & BIT(0)) {
-		eva_kmd_debug_log_dump();
-		eva_cmd_msg_queue_dump();
-	}
 #endif
 	list_for_each_entry(inst, &core->instances, list) {
 		cvp_print_inst(CVP_ERR, inst);
@@ -1614,14 +1594,23 @@ void msm_cvp_ssr_handler(struct work_struct *work)
 	ops_tbl = core->dev_ops;
 
 	if (core->ssr_type == SSR_SESSION_ABORT) {
-		struct msm_cvp_inst *inst = NULL, *s, *inst_temp;
+		struct msm_cvp_inst *inst = NULL, *inst_temp;
+		void *sess = NULL;
+		bool valid;
 
 		dprintk(CVP_ERR, "Session abort triggered\n");
 		mutex_lock(&core->lock);
 		list_for_each_entry_safe(inst, inst_temp, &core->instances, list) {
 			if (inst != NULL) {
-				s = cvp_get_inst_validate(core, inst);
-				if (!s) {
+				valid = false;
+				if (inst->session) {
+					sess = get_sess_from_idr(inst);
+					if (sess && sess == inst->session &&
+							!call_hfi_op(ops_tbl,
+								validate_session, sess, __func__))
+						valid = true;
+				}
+				if (!valid) {
 					dprintk(CVP_WARN, "%s: Session is not valid\n",
 						__func__);
 					continue;
@@ -1630,7 +1619,6 @@ void msm_cvp_ssr_handler(struct work_struct *work)
 					"Session to abort: inst %#x ref %x\n",
 					inst, kref_read(&inst->kref));
 				print_hfi_queue_info(ops_tbl);
-				cvp_put_inst(s);
 			} else {
 				dprintk(CVP_WARN, "No active CVP session to abort\n");
 			}
